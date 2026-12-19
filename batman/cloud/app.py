@@ -6,7 +6,13 @@ Control plane (Bearer-token auth):
     GET/POST /models
     GET/POST /keys, DELETE /keys/{key_id}
     PUT /models/{model_id}/upstream
-    GET /v1/threats, GET /v1/metrics   (tenant-scoped)
+    GET /models/{model_id}/upstream, POST /models/{model_id}/upstream/test
+    GET /v1/threats, GET /v1/activity, GET /v1/metrics   (tenant-scoped)
+    GET/POST /auth/tokens, DELETE /auth/tokens/{token_id}
+
+Control-plane credentials are either a login session (full access) or a scoped
+access token (bm_pat_...) limited to "read" and/or "write". Access tokens can
+never mint API keys or further tokens.
 
 Data plane (API-key auth via x-api-key):
     POST /v1/predict
@@ -23,15 +29,19 @@ Design notes preserving Phase 1:
 
 from __future__ import annotations
 
+import base64
+import binascii
 import os
+import time
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 
 from batman.adapters_http import MLServiceError
 from batman.cloud.schemas import (
+    CreateAccessTokenRequest,
     CreateKeyRequest,
     CreateProjectRequest,
     FeedbackRequest,
@@ -41,8 +51,10 @@ from batman.cloud.schemas import (
     SignupRequest,
     TokenResponse,
     UpstreamRequest,
+    UpstreamTestRequest,
 )
-from batman.cloud.service import ControlPlaneService, ServiceError
+from batman.cloud.service import ACCESS_TOKEN_PREFIX, ControlPlaneService, ServiceError
+from batman.cloud.ssrf import UpstreamURLError, validate_upstream_url
 from batman.cloud.upstream import adapter_from_config
 from batman.config import get_settings
 from batman.db.database import Database
@@ -108,11 +120,12 @@ def create_cloud_app(database_url: str | None = None, enable_llm: bool = False) 
     else:
         cors_origins = [o.strip() for o in raw_origins.split(",") if o.strip() and o.strip() != "*"]
 
-    # Allow any Vercel domain preview automatically alongside localhost
+    # Preview deployments can be allowed with BATMAN_CORS_ORIGIN_REGEX. Keep it
+    # specific to your project: "*.vercel.app" would admit anyone's site.
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cors_origins,
-        allow_origin_regex=r"^https://.*\.vercel\.app$",
+        allow_origin_regex=os.getenv("BATMAN_CORS_ORIGIN_REGEX") or None,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -130,14 +143,31 @@ def create_cloud_app(database_url: str | None = None, enable_llm: bool = False) 
         _startup_logger.warning(_w)
 
     # ---------------- auth dependencies ----------------
-    def current_user(authorization: str | None = Header(default=None)):
-        if not authorization or not authorization.lower().startswith("bearer "):
-            raise HTTPException(status_code=401, detail="missing_bearer_token")
-        token = authorization.split(" ", 1)[1].strip()
-        user = service.user_from_token(token)
-        if not user:
-            raise HTTPException(status_code=401, detail="invalid_or_expired_token")
-        return user
+    def principal(scope: str | None):
+        """Dependency resolving the caller. ``scope`` is what an access token must
+        hold; ``None`` means only a login session is accepted."""
+
+        def resolve(authorization: str | None = Header(default=None)):
+            if not authorization or not authorization.lower().startswith("bearer "):
+                raise HTTPException(status_code=401, detail="missing_bearer_token")
+            token = authorization.split(" ", 1)[1].strip()
+            if token.startswith(ACCESS_TOKEN_PREFIX):
+                found = service.user_from_access_token(token)
+                user, scopes = found if found else (None, [])
+            else:
+                user, scopes = service.user_from_token(token), None
+            if not user or user.status != "active":
+                raise HTTPException(status_code=401, detail="invalid_or_expired_token")
+            if scopes is not None and scope not in scopes:
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"token_missing_scope:{scope}" if scope else "login_session_required",
+                )
+            return user
+
+        return resolve
+
+    reader, writer, session_user = principal("read"), principal("write"), principal(None)
 
     def authenticate_api_key(x_api_key: str | None = Header(default=None)):
         """Resolve an API key to its (project_id, model_id, key_id). Data plane."""
@@ -159,24 +189,13 @@ def create_cloud_app(database_url: str | None = None, enable_llm: bool = False) 
     # ---------------- auth endpoints ----------------
     @app.get("/v1/db-health")
     def db_health():
+        # Public endpoint: report status only, log the details.
         try:
-            backend = "postgres" if getattr(db, "is_postgres", False) else "sqlite"
-            url_display = db.url.split("@")[-1] if "@" in db.url else db.url
-            user_count = service.users.db.query_one("SELECT count(*) as c FROM users")
-            return {
-                "status": "ok",
-                "backend": backend,
-                "url": url_display,
-                "users": user_count.get("c", 0) if user_count else 0,
-            }
-        except Exception as e:
-            import traceback
-            return {
-                "status": "error",
-                "backend": "postgres" if getattr(db, "is_postgres", False) else "sqlite",
-                "error": f"{type(e).__name__}: {e}",
-                "traceback": traceback.format_exc(),
-            }
+            db.query_one("SELECT 1 AS ok")
+        except Exception:
+            _startup_logger.exception("db_health_failed")
+            raise HTTPException(status_code=503, detail="database_unavailable")
+        return {"status": "ok"}
 
     @app.post("/auth/signup", response_model=TokenResponse)
     def signup(req: SignupRequest):
@@ -187,16 +206,14 @@ def create_cloud_app(database_url: str | None = None, enable_llm: bool = False) 
             raise HTTPException(status_code=400, detail=str(e))
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
-        except Exception as e:
-            import traceback
-            traceback.print_exc()
-            raise HTTPException(status_code=500, detail=f"signup_error: {type(e).__name__}: {e}")
+        except Exception:
+            _startup_logger.exception("signup_failed")
+            raise HTTPException(status_code=500, detail="signup_error")
         try:
             token = service_login(service, req.email, req.password)
-        except Exception as e:
-            import traceback
-            traceback.print_exc()
-            raise HTTPException(status_code=500, detail=f"token_error: {type(e).__name__}: {e}")
+        except Exception:
+            _startup_logger.exception("token_failed")
+            raise HTTPException(status_code=500, detail="token_error")
         return TokenResponse(token=token)
 
     @app.post("/auth/login", response_model=TokenResponse)
@@ -206,19 +223,39 @@ def create_cloud_app(database_url: str | None = None, enable_llm: bool = False) 
             token = service.login(req.email, req.password)
         except ServiceError:
             raise HTTPException(status_code=401, detail="invalid_credentials")
-        except Exception as e:
-            import traceback
-            traceback.print_exc()
-            raise HTTPException(status_code=500, detail=f"login_error: {type(e).__name__}: {e}")
+        except Exception:
+            _startup_logger.exception("login_failed")
+            raise HTTPException(status_code=500, detail="login_error")
         return TokenResponse(token=token)
 
+    @app.post("/auth/tokens")
+    def create_access_token(req: CreateAccessTokenRequest, user=Depends(session_user)):
+        _throttle_control(control_limiter, f"tokengen:{user.user_id}")
+        raw, token = service.create_access_token(
+            user.user_id, req.name, req.scopes, req.expires_in_days
+        )
+        # Raw token returned exactly once.
+        return {"access_token": raw, **_token_view(token)}
+
+    @app.get("/auth/tokens")
+    def list_access_tokens(user=Depends(session_user)):
+        return {"access_tokens": [
+            _token_view(t) for t in service.access_tokens.list_for_user(user.user_id)
+        ]}
+
+    @app.delete("/auth/tokens/{token_id}")
+    def revoke_access_token(token_id: str, user=Depends(session_user)):
+        if not service.access_tokens.revoke_owned(token_id, user.user_id):
+            raise HTTPException(status_code=404, detail="token_not_found")
+        return {"status": "revoked", "token_id": token_id}
+
     @app.get("/auth/me")
-    def me(user=Depends(current_user)):
+    def me(user=Depends(reader)):
         return {"user_id": user.user_id, "email": user.email, "display_name": user.display_name}
 
     # ---------------- projects ----------------
     @app.post("/projects")
-    def create_project(req: CreateProjectRequest, user=Depends(current_user)):
+    def create_project(req: CreateProjectRequest, user=Depends(writer)):
         try:
             p = service.create_project(user.user_id, req.name, req.environment)
         except ServiceError as e:
@@ -226,7 +263,7 @@ def create_cloud_app(database_url: str | None = None, enable_llm: bool = False) 
         return {"project_id": p.project_id, "name": p.name, "environment": p.environment}
 
     @app.get("/projects")
-    def list_projects(user=Depends(current_user)):
+    def list_projects(user=Depends(reader)):
         return {"projects": [
             {"project_id": p.project_id, "name": p.name, "environment": p.environment,
              "created_at": p.created_at}
@@ -235,7 +272,7 @@ def create_cloud_app(database_url: str | None = None, enable_llm: bool = False) 
 
     # ---------------- models ----------------
     @app.post("/models")
-    def register_model(req: RegisterModelRequest, user=Depends(current_user)):
+    def register_model(req: RegisterModelRequest, user=Depends(writer)):
         try:
             m = service.register_model(user.user_id, req.project_id, req.name)
         except ServiceError as e:
@@ -243,7 +280,7 @@ def create_cloud_app(database_url: str | None = None, enable_llm: bool = False) 
         return {"model_id": m.model_id, "project_id": m.project_id, "name": m.name}
 
     @app.get("/models")
-    def list_models(project_id: str | None = None, user=Depends(current_user)):
+    def list_models(project_id: str | None = None, user=Depends(reader)):
         try:
             models = service.list_models(user.user_id, project_id)
         except ServiceError as e:
@@ -256,7 +293,7 @@ def create_cloud_app(database_url: str | None = None, enable_llm: bool = False) 
 
     # ---------------- API keys ----------------
     @app.post("/keys")
-    def create_key(req: CreateKeyRequest, user=Depends(current_user)):
+    def create_key(req: CreateKeyRequest, user=Depends(session_user)):
         # Throttle key minting per user (anti key-farming). Requires a valid
         # bearer token already, so this is a modest per-account cap.
         _throttle_control(control_limiter, f"keygen:{user.user_id}")
@@ -265,16 +302,17 @@ def create_cloud_app(database_url: str | None = None, enable_llm: bool = False) 
                 user.user_id, req.project_id, req.model_id, req.name, req.expires_at
             )
         except ServiceError as e:
-            raise HTTPException(status_code=404, detail=str(e))
+            code = 400 if str(e) == "invalid_expires_at" else 404
+            raise HTTPException(status_code=code, detail=str(e))
         # Raw key returned exactly once.
         return {"api_key": raw, **meta}
 
     @app.get("/keys")
-    def list_keys(user=Depends(current_user)):
+    def list_keys(user=Depends(reader)):
         return {"api_keys": service.list_api_keys(user.user_id)}
 
     @app.delete("/keys/{key_id}")
-    def revoke_key(key_id: str, user=Depends(current_user)):
+    def revoke_key(key_id: str, user=Depends(writer)):
         ok = service.revoke_api_key(user.user_id, key_id)
         if not ok:
             raise HTTPException(status_code=404, detail="key_not_found")
@@ -282,7 +320,7 @@ def create_cloud_app(database_url: str | None = None, enable_llm: bool = False) 
 
     # ---------------- upstream config (existing-ML-API protection) ----------------
     @app.put("/models/{model_id}/upstream")
-    def set_upstream(model_id: str, req: UpstreamRequest, user=Depends(current_user)):
+    def set_upstream(model_id: str, req: UpstreamRequest, user=Depends(writer)):
         try:
             service.set_upstream(
                 user.user_id, model_id, url=req.url, method=req.method,
@@ -295,7 +333,7 @@ def create_cloud_app(database_url: str | None = None, enable_llm: bool = False) 
             # A rejected/unsafe upstream URL is a client error (400); a
             # not-owned model is 404.
             msg = str(e)
-            code = 400 if msg.startswith("upstream_url_") else 404
+            code = 400 if msg.startswith("upstream_") else 404
             raise HTTPException(status_code=code, detail=msg)
         except RuntimeError as e:
             # Encryption unavailable while an upstream secret was supplied.
@@ -304,14 +342,93 @@ def create_cloud_app(database_url: str | None = None, enable_llm: bool = False) 
         return {"status": "configured", "model_id": model_id, "url": req.url,
                 "auth_type": req.auth_type}
 
+    def _owned_upstream(user, model_id: str):
+        try:
+            return service.get_owned_upstream(user.user_id, model_id)
+        except ServiceError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+
+    @app.get("/models/{model_id}/upstream")
+    def get_upstream(model_id: str, user=Depends(reader)):
+        cfg = _owned_upstream(user, model_id)
+        return {
+            "model_id": cfg.model_id, "url": cfg.url, "predict_path": cfg.predict_path,
+            "request_format": cfg.request_format, "response_format": cfg.response_format,
+            "auth_type": cfg.auth_type, "auth_header_name": cfg.auth_header_name,
+            "has_auth_secret": bool(cfg.auth_secret_enc), "timeout_s": cfg.timeout_s,
+            "updated_at": cfg.updated_at,
+        }
+
+    @app.post("/models/{model_id}/upstream/test")
+    def test_upstream(model_id: str, req: UpstreamTestRequest, user=Depends(writer)):
+        """Send sample rows straight to the upstream, bypassing detection."""
+        _throttle_control(control_limiter, f"upstreamtest:{user.user_id}")
+        cfg = _owned_upstream(user, model_id)
+        started = time.perf_counter()
+        result: dict[str, Any] = {"ok": False, "error": None, "prediction": None}
+        try:
+            validate_upstream_url(cfg.url)  # DNS may have changed since it was saved
+            result["prediction"] = _get_adapter(cfg).predict(req.inputs)
+            result["ok"] = True
+        except UpstreamURLError as e:
+            result["error"] = str(e)
+        except MLServiceError as e:
+            # Category only; upstream response bodies are not relayed.
+            result["error"] = str(e).split(":", 1)[0]
+        result["latency_ms"] = round((time.perf_counter() - started) * 1000, 1)
+        return result
+
     # ---------------- tenant-scoped monitoring ----------------
+    def telemetry_filters(
+        project_id: str | None = None,
+        model_id: str | None = None,
+        session_id: str | None = None,
+        key_id: str | None = None,
+        threat_type: str | None = None,
+        threat_level: str | None = None,
+        action: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        user=Depends(reader),
+    ) -> dict[str, Any]:
+        """Shared filters. The result always carries the tenant boundary."""
+        try:
+            project_ids = service.project_scope(user.user_id, project_id)
+        except ServiceError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        return {
+            "project_ids": project_ids, "model_id": model_id, "session_id": session_id,
+            "key_id": key_id, "threat_type": threat_type, "threat_level": threat_level,
+            "action": action, "since": _utc_iso(since), "until": _utc_iso(until),
+        }
+
     @app.get("/v1/threats")
-    def threats(limit: int = 100, user=Depends(current_user)):
-        pids = service.project_ids_for_user(user.user_id)
-        return {"threats": store._telemetry.get_threats(limit=limit, project_ids=pids)}
+    def threats(
+        limit: int = Query(100, ge=1, le=500),
+        cursor: str | None = None,
+        filters: dict = Depends(telemetry_filters),
+    ):
+        # One extra row tells us whether another page exists.
+        rows = store._telemetry.get_threats(
+            limit=limit + 1, before=_decode_cursor(cursor), **filters
+        )
+        page = rows[:limit]
+        return {
+            "threats": page,
+            "next_cursor": _encode_cursor(page[-1]) if len(rows) > limit else None,
+        }
+
+    @app.get("/v1/activity")
+    def activity(
+        group_by: Literal["session", "key"] = "session",
+        limit: int = Query(50, ge=1, le=200),
+        filters: dict = Depends(telemetry_filters),
+    ):
+        return {"group_by": group_by,
+                "activity": store._telemetry.activity(group_by, limit=limit, **filters)}
 
     @app.get("/v1/threats/{request_id}")
-    def threat_detail(request_id: str, user=Depends(current_user)):
+    def threat_detail(request_id: str, user=Depends(reader)):
         event = store.get_telemetry(request_id)
         if not event:
             raise HTTPException(status_code=404, detail="not_found")
@@ -322,9 +439,8 @@ def create_cloud_app(database_url: str | None = None, enable_llm: bool = False) 
         return event
 
     @app.get("/v1/metrics")
-    def metrics(user=Depends(current_user)):
-        pids = service.project_ids_for_user(user.user_id)
-        return store._telemetry.metrics_summary(project_ids=pids)
+    def metrics(filters: dict = Depends(telemetry_filters)):
+        return store._telemetry.metrics_summary(**filters)
 
     # ---------------- data plane ----------------
     @app.get("/v1/health")
@@ -384,13 +500,17 @@ def create_cloud_app(database_url: str | None = None, enable_llm: bool = False) 
         )
 
         if decision.action == Action.BLOCK and engine.mode == "enforce":
-            raise HTTPException(status_code=403, detail={"message": "blocked", **decision.to_dict()})
+            raise HTTPException(status_code=403, detail={
+                "message": "blocked", "request_id": event.request_id, **decision.to_dict()})
 
         # 2) Only if allowed (and not analyze-only) do we call the upstream model.
         prediction = None
+        note = None
         if not req.analyze_only and decision.allowed():
             cfg = service.get_upstream(key.model_id)
-            if cfg is not None:
+            if cfg is None:
+                note = "no_upstream_configured"
+            else:
                 # Reuse a pooled adapter (see _get_adapter) instead of building
                 # a new HTTP connection per request.
                 adapter = _get_adapter(cfg)
@@ -404,12 +524,14 @@ def create_cloud_app(database_url: str | None = None, enable_llm: bool = False) 
         body["latency_ms"] = event.latency_ms
         body["prediction"] = prediction
         if decision.action == Action.RATE_LIMIT and engine.mode == "enforce":
-            body["note"] = "rate_limited"
+            note = "rate_limited"
+        if note:
+            body["note"] = note
         return body
 
     # ---------------- analyst feedback (dashboard, Bearer, tenant-scoped) ----------------
     @app.post("/v1/feedback")
-    def submit_feedback(req: FeedbackRequest, user=Depends(current_user)):
+    def submit_feedback(req: FeedbackRequest, user=Depends(writer)):
         try:
             service.submit_feedback(
                 user.user_id, req.request_id, req.label, req.analyst_note
@@ -420,7 +542,7 @@ def create_cloud_app(database_url: str | None = None, enable_llm: bool = False) 
         return {"status": "recorded", "request_id": req.request_id}
 
     @app.get("/v1/feedback")
-    def list_feedback(limit: int = 200, user=Depends(current_user)):
+    def list_feedback(limit: int = Query(200, ge=1, le=500), user=Depends(reader)):
         return {"feedback": service.list_feedback(user.user_id, limit=limit)}
 
     # ---------------- data-plane feedback (SDK / API-key auth) ----------------
@@ -437,6 +559,38 @@ def create_cloud_app(database_url: str | None = None, enable_llm: bool = False) 
         return {"status": "recorded", "request_id": request_id}
 
     return app
+
+
+def _token_view(t) -> dict[str, Any]:
+    return {
+        "token_id": t.token_id, "name": t.name, "scopes": t.scopes, "status": t.status,
+        "created_at": t.created_at, "expires_at": t.expires_at, "last_used_at": t.last_used_at,
+    }
+
+
+def _utc_iso(value: datetime | None) -> str | None:
+    """Match the stored timestamp format (UTC ISO-8601), which sorts as text."""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat()
+
+
+def _encode_cursor(row: dict) -> str:
+    return base64.urlsafe_b64encode(f"{row['timestamp']}|{row['request_id']}".encode()).decode()
+
+
+def _decode_cursor(cursor: str | None) -> tuple[str, str] | None:
+    if not cursor:
+        return None
+    try:
+        timestamp, sep, request_id = base64.urlsafe_b64decode(cursor).decode().partition("|")
+    except (binascii.Error, ValueError):
+        sep = ""
+    if not sep:
+        raise HTTPException(status_code=400, detail="invalid_cursor")
+    return timestamp, request_id
 
 
 def _throttle_control(limiter: SlidingWindowRateLimiter, key: str) -> None:

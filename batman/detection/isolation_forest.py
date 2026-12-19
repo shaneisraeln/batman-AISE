@@ -81,6 +81,30 @@ class IsolationForestDetector(Detector):
             extra={"raw_decision": float(raw[0]), "threshold": a.threshold},
         )
 
+    def batch_score(self, features: np.ndarray, rows: np.ndarray) -> float:
+        """Anomaly score for a multi-row request: upper quartile over its rows.
+
+        The first-row feature vector supplies the behavioral features; the input
+        statistics are recomputed per row. The maximum is deliberately not used:
+        among hundreds of clean rows the most unusual one always scores high.
+        """
+        if not self.ready:
+            return 0.0
+        finite = np.where(np.isfinite(rows), rows, 0.0)
+        stats = {
+            "input_mean": finite.mean(axis=1),
+            "input_std": finite.std(axis=1),
+            "input_min": finite.min(axis=1),
+            "input_max": finite.max(axis=1),
+            "input_norm": np.linalg.norm(finite, axis=1),
+        }
+        x = np.tile(np.asarray(features, dtype=float), (len(rows), 1))
+        for name, values in stats.items():
+            x[:, FEATURE_ORDER.index(name)] = values
+        a = self.artifacts
+        scores = self._normalize(a.model.decision_function(a.scaler.transform(x)))
+        return float(np.quantile(scores, 0.75))
+
     # --- persistence ---
     def save(self, path: str) -> None:
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)

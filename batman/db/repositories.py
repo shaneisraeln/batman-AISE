@@ -11,7 +11,7 @@ import json
 from typing import Any
 
 from batman.db.database import Database
-from batman.db.models import Model, Project, UpstreamConfig, User
+from batman.db.models import AccessToken, Model, Project, UpstreamConfig, User
 from batman.gateway.auth import APIKeyRecord
 
 
@@ -240,44 +240,65 @@ class TelemetryRepository:
             """INSERT OR REPLACE INTO telemetry
                (request_id, timestamp, project_id, model_id, session_id, detector_version,
                 features, anomaly_score, extraction_score, threat_type, threat_level,
-                action, latency_ms, reason)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
+                action, latency_ms, reason, key_id, row_count, evidence, explanation)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
             if not self.db.is_postgres else
             """INSERT INTO telemetry
                (request_id, timestamp, project_id, model_id, session_id, detector_version,
                 features, anomaly_score, extraction_score, threat_type, threat_level,
-                action, latency_ms, reason)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                action, latency_ms, reason, key_id, row_count, evidence, explanation)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT (request_id) DO UPDATE SET
                  timestamp=EXCLUDED.timestamp, action=EXCLUDED.action,
                  threat_type=EXCLUDED.threat_type, threat_level=EXCLUDED.threat_level""",
             (event.request_id, event.timestamp, event.project_id, event.model_id,
              event.session_id, event.detector_version, json.dumps(event.features, default=str),
              event.anomaly_score, event.extraction_score, event.threat_type, event.threat_level,
-             event.action, event.latency_ms, event.reason),
+             event.action, event.latency_ms, event.reason, event.key_id, event.row_count,
+             _dump(event.evidence), _dump(event.explanation)),
         )
 
     def get(self, request_id: str) -> dict | None:
         row = self.db.query_one("SELECT * FROM telemetry WHERE request_id = ?", (request_id,))
         return self._parse(row) if row else None
 
-    def get_threats(self, limit: int = 100, project_ids: list[str] | None = None) -> list[dict]:
-        if project_ids is not None:
-            if not project_ids:
-                return []
-            placeholders = ",".join("?" for _ in project_ids)
-            rows = self.db.query(
-                f"""SELECT * FROM telemetry WHERE threat_type != 'NONE'
-                    AND project_id IN ({placeholders})
-                    ORDER BY timestamp DESC LIMIT ?""",
-                (*project_ids, limit),
-            )
-        else:
-            rows = self.db.query(
-                "SELECT * FROM telemetry WHERE threat_type != 'NONE' ORDER BY timestamp DESC LIMIT ?",
-                (limit,),
-            )
+    def get_threats(
+        self, limit: int = 100, project_ids: list[str] | None = None, **filters: Any
+    ) -> list[dict]:
+        """Flagged requests, newest first. See ``_telemetry_where`` for filters."""
+        where, params = _telemetry_where(project_ids, threats_only=True, **filters)
+        rows = self.db.query(
+            f"SELECT * FROM telemetry{where} ORDER BY timestamp DESC, request_id DESC LIMIT ?",
+            (*params, limit),
+        )
         return [self._parse(r) for r in rows]
+
+    def activity(
+        self, group_by: str, limit: int = 50, project_ids: list[str] | None = None,
+        **filters: Any,
+    ) -> list[dict]:
+        """Traffic totals per session or per API key, most suspicious first."""
+        columns = {"session": "project_id, model_id, session_id",
+                   "key": "project_id, model_id, key_id"}[group_by]
+        where, params = _telemetry_where(project_ids, **filters)
+        return self.db.query(
+            f"""SELECT {columns},
+                       COUNT(*) AS requests,
+                       SUM(COALESCE(row_count, 1)) AS input_rows,
+                       COUNT(DISTINCT session_id) AS sessions,
+                       SUM(CASE WHEN threat_type != 'NONE' THEN 1 ELSE 0 END) AS threats,
+                       SUM(CASE WHEN action = 'BLOCK' THEN 1 ELSE 0 END) AS blocked,
+                       SUM(CASE WHEN action = 'RATE_LIMIT' THEN 1 ELSE 0 END) AS rate_limited,
+                       SUM(CASE WHEN action = 'ESCALATE' THEN 1 ELSE 0 END) AS escalated,
+                       MAX(anomaly_score) AS max_anomaly_score,
+                       MAX(extraction_score) AS max_extraction_score,
+                       MIN(timestamp) AS first_seen,
+                       MAX(timestamp) AS last_seen
+                FROM telemetry{where}
+                GROUP BY {columns}
+                ORDER BY threats DESC, requests DESC LIMIT ?""",
+            (*params, limit),
+        )
 
     def get_recent(self, limit: int = 500) -> list[dict]:
         rows = self.db.query(
@@ -285,14 +306,8 @@ class TelemetryRepository:
         )
         return [self._parse(r) for r in rows]
 
-    def metrics_summary(self, project_ids: list[str] | None = None) -> dict:
-        where, params = "", ()
-        if project_ids is not None:
-            if not project_ids:
-                return _empty_metrics()
-            placeholders = ",".join("?" for _ in project_ids)
-            where = f" WHERE project_id IN ({placeholders})"
-            params = tuple(project_ids)
+    def metrics_summary(self, project_ids: list[str] | None = None, **filters: Any) -> dict:
+        where, params = _telemetry_where(project_ids, **filters)
         total = (self.db.query_one(f"SELECT COUNT(*) c FROM telemetry{where}", params) or {}).get("c", 0)
         by_action = self.db.query(f"SELECT action, COUNT(*) c FROM telemetry{where} GROUP BY action", params)
         by_threat = self.db.query(f"SELECT threat_type, COUNT(*) c FROM telemetry{where} GROUP BY threat_type", params)
@@ -318,6 +333,11 @@ class TelemetryRepository:
             d["features"] = json.loads(d.get("features") or "{}")
         except (json.JSONDecodeError, TypeError):
             d["features"] = {}
+        for column in ("evidence", "explanation"):
+            try:
+                d[column] = json.loads(d[column]) if d.get(column) else None
+            except (json.JSONDecodeError, TypeError):
+                d[column] = None
         return d
 
 
@@ -355,9 +375,89 @@ class FeedbackRepository:
         )
 
 
-def _empty_metrics() -> dict:
-    return {
-        "total_requests": 0, "allowed": 0, "blocked": 0, "rate_limited": 0,
-        "escalated": 0, "actions": {}, "threat_categories": {}, "active_threats": 0,
-        "avg_latency_ms": 0.0,
-    }
+class AccessTokenRepository:
+    def __init__(self, db: Database):
+        self.db = db
+
+    def create(self, t: AccessToken) -> None:
+        self.db.execute(
+            """INSERT INTO access_tokens
+               (token_id, user_id, name, token_hash, scopes, status, created_at, expires_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (t.token_id, t.user_id, t.name, t.token_hash, " ".join(t.scopes), t.status,
+             t.created_at, t.expires_at),
+        )
+
+    def get_by_hash(self, token_hash: str) -> AccessToken | None:
+        row = self.db.query_one(
+            "SELECT * FROM access_tokens WHERE token_hash = ?", (token_hash,)
+        )
+        return self._row(row) if row else None
+
+    def list_for_user(self, user_id: str) -> list[AccessToken]:
+        return [self._row(r) for r in self.db.query(
+            "SELECT * FROM access_tokens WHERE user_id = ? ORDER BY created_at DESC", (user_id,)
+        )]
+
+    def revoke_owned(self, token_id: str, user_id: str) -> bool:
+        return self.db.execute(
+            "UPDATE access_tokens SET status = 'revoked' WHERE token_id = ? AND user_id = ?",
+            (token_id, user_id),
+        ) > 0
+
+    def touch(self, token_id: str, when_iso: str) -> None:
+        self.db.execute(
+            "UPDATE access_tokens SET last_used_at = ? WHERE token_id = ?", (when_iso, token_id)
+        )
+
+    @staticmethod
+    def _row(r: dict) -> AccessToken:
+        return AccessToken(**{**r, "scopes": r["scopes"].split()})
+
+
+_EXACT_FILTERS = {"model_id", "session_id", "key_id", "threat_type", "threat_level", "action"}
+
+
+def _telemetry_where(
+    project_ids: list[str] | None,
+    threats_only: bool = False,
+    since: str | None = None,
+    until: str | None = None,
+    before: tuple[str, str] | None = None,
+    **exact: str | None,
+) -> tuple[str, tuple]:
+    """Build a WHERE clause. ``project_ids`` is the tenant boundary: an empty list
+    matches nothing, and only ``None`` (single-tenant gateway) means unrestricted.
+
+    ``before`` is a (timestamp, request_id) pagination position.
+    """
+    clauses: list[str] = []
+    params: list[Any] = []
+    if project_ids is not None:
+        if project_ids:
+            clauses.append(f"project_id IN ({','.join('?' for _ in project_ids)})")
+            params.extend(project_ids)
+        else:
+            clauses.append("1 = 0")
+    if threats_only:
+        clauses.append("threat_type != 'NONE'")
+    if since:
+        clauses.append("timestamp >= ?")
+        params.append(since)
+    if until:
+        clauses.append("timestamp < ?")
+        params.append(until)
+    if before:
+        clauses.append("(timestamp < ? OR (timestamp = ? AND request_id < ?))")
+        params.extend((before[0], before[0], before[1]))
+    for column, value in exact.items():
+        if column not in _EXACT_FILTERS:
+            raise ValueError(f"unsupported filter: {column}")
+        if value is not None:
+            clauses.append(f"{column} = ?")
+            params.append(value)
+    return (" WHERE " + " AND ".join(clauses) if clauses else ""), tuple(params)
+
+
+def _dump(value: dict | None) -> str | None:
+    return json.dumps(value, default=str) if value is not None else None

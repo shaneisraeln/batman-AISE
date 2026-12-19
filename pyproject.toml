@@ -54,7 +54,7 @@ all = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["batman*"]
+include = ["batman", "batman.*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Publish batman-ml SDK package to PyPI or TestPyPI.
+"""Publish batman-ml or batman-mcp to PyPI or TestPyPI.
+
+batman-mcp depends on batman-ml, so publish batman-ml first.
 
 Usage:
-    python scripts/publish_sdk.py [--repository pypi|testpypi] [--dry-run]
+    python scripts/publish_sdk.py [--package batman-ml|batman-mcp] [--repository pypi|testpypi] [--dry-run]
 """
 
 from __future__ import annotations
@@ -15,8 +17,7 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SDK_DIR = REPO_ROOT / "sdk"
-DIST_DIR = SDK_DIR / "dist"
+PACKAGES = {"batman-ml": REPO_ROOT / "sdk", "batman-mcp": REPO_ROOT / "batman-mcp"}
 
 
 def run(cmd: list[str], check: bool = True, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
@@ -25,7 +26,8 @@ def run(cmd: list[str], check: bool = True, env: dict[str, str] | None = None) -
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Build and publish batman-ml to PyPI.")
+    parser = argparse.ArgumentParser(description="Build and publish a package to PyPI.")
+    parser.add_argument("--package", choices=list(PACKAGES), default="batman-ml")
     parser.add_argument(
         "--repository",
         choices=["pypi", "testpypi"],
@@ -35,7 +37,7 @@ def main() -> int:
     parser.add_argument(
         "--skip-build",
         action="store_true",
-        help="Skip rebuilding the wheel and sdist in sdk/dist",
+        help="Skip rebuilding the wheel and sdist in the package's dist folder",
     )
     parser.add_argument(
         "--dry-run",
@@ -43,16 +45,21 @@ def main() -> int:
         help="Run twine check only; do not upload",
     )
     args = parser.parse_args()
+    package_dir = PACKAGES[args.package]
+    dist_dir = package_dir / "dist"
 
     # Step 1: Build package
     if not args.skip_build:
-        print("\n--- 1. Building SDK package in sdk/ ---")
-        run([sys.executable, "-m", "build", str(SDK_DIR)])
+        print(f"\n--- 1. Building {args.package} ---")
+        # Leftovers from an earlier version would be uploaded again and rejected.
+        for old in [*dist_dir.glob("*.whl"), *dist_dir.glob("*.tar.gz")]:
+            old.unlink()
+        run([sys.executable, "-m", "build", str(package_dir)])
 
     # Step 2: Twine check
-    artifacts = list(DIST_DIR.glob("*.whl")) + list(DIST_DIR.glob("*.tar.gz"))
+    artifacts = list(dist_dir.glob("*.whl")) + list(dist_dir.glob("*.tar.gz"))
     if not artifacts:
-        print(f"Error: No artifacts found in {DIST_DIR}")
+        print(f"Error: No artifacts found in {dist_dir}")
         return 1
 
     print("\n--- 2. Checking artifacts with twine ---")
@@ -104,10 +111,10 @@ def main() -> int:
         print("\n Successfully published to PyPI!")
         if args.repository == "pypi":
             print("Verify installation:")
-            print("    pip install --upgrade batman-ml")
+            print(f"    pip install --upgrade {args.package}")
         else:
             print("Verify installation from TestPyPI:")
-            print("    pip install --index-url https://test.pypi.org/simple/ --no-deps batman-ml")
+            print(f"    pip install --index-url https://test.pypi.org/simple/ --no-deps {args.package}")
     else:
         print(f"\n❌ Upload failed with exit code {result.returncode}.")
         return result.returncode

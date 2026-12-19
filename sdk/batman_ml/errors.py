@@ -30,16 +30,31 @@ class BlockedError(BatmanError):
         self.decision = decision or {}
 
 
-class RateLimitedError(BatmanError):
-    """The request was rate-limited (HTTP 429)."""
+class EscalatedError(BatmanError):
+    """BATMAN held the request for human review, so there is no prediction."""
 
-    def __init__(self, message: str, retry_after: float | None = None):
+    def __init__(self, message: str, decision: dict | None = None):
+        super().__init__(message)
+        self.decision = decision or {}
+
+
+class RateLimitedError(BatmanError):
+    """The request was rate-limited, by HTTP 429 or by a policy decision."""
+
+    def __init__(
+        self, message: str, retry_after: float | None = None, decision: dict | None = None
+    ):
         super().__init__(message)
         self.retry_after = retry_after
+        self.decision = decision or {}
+
+
+class NotFoundError(BatmanError):
+    """The resource does not exist or belongs to another account (HTTP 404)."""
 
 
 class ValidationError(BatmanError):
-    """The request payload failed validation (HTTP 400/422)."""
+    """The request payload failed validation (HTTP 400/413/422)."""
 
 
 class UpstreamError(BatmanError):

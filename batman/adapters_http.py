@@ -80,7 +80,11 @@ class HTTPModelAdapter(ModelAdapter):
             raise MLServiceError(
                 f"upstream_status_{resp.status_code}: {resp.text[:200]}"
             )
-        return self.response_parser(resp.json())
+        try:
+            payload = resp.json()
+        except ValueError as exc:
+            raise MLServiceError("upstream_invalid_json") from exc
+        return self.response_parser(payload)
 
     def predict_proba(self, inputs: Any) -> Any | None:
         """Return upstream probabilities if the service provides them."""

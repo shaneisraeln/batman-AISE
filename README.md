@@ -101,6 +101,14 @@ credentials.
 
 ---
 
+## Use it from an AI assistant (MCP)
+
+[`batman-mcp`](batman-mcp/README.md) lets an assistant such as Claude investigate
+detections: *"What attacked my models today?"*, *"Why was this request blocked?"*
+It is read-only unless you turn writes on.
+
+---
+
 ## Quick start
 
 ### 1. Install (Python 3.11)
@@ -250,6 +258,8 @@ batman/        core package: gateway, features, detection, agents, rag, llm, pol
 attacks/       controlled traffic simulators (normal, abuse, extraction, anomalies)
 training/      demo model + detector training, trace replay
 evaluation/    metrics, baseline experiments, drift
+sdk/           batman-ml, the Python client on PyPI
+batman-mcp/    MCP server for AI assistants
 dashboard/     React + Vite + Recharts security dashboard
 scripts/       demo driver
 tests/         pytest suite

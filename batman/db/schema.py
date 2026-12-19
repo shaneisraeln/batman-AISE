@@ -89,7 +89,25 @@ CREATE TABLE IF NOT EXISTS telemetry (
     threat_level TEXT,
     action TEXT,
     latency_ms REAL,
-    reason TEXT
+    reason TEXT,
+    key_id TEXT,
+    row_count INTEGER,
+    evidence TEXT,
+    explanation TEXT
+);
+
+-- Scoped, revocable tokens for tools acting on a user's behalf (SDK, MCP).
+-- Only the SHA-256 hash is stored.
+CREATE TABLE IF NOT EXISTS access_tokens (
+    token_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    scopes TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    last_used_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS feedback (
@@ -112,6 +130,7 @@ CREATE INDEX IF NOT EXISTS idx_telemetry_threat ON telemetry(threat_type);
 CREATE INDEX IF NOT EXISTS idx_telemetry_session ON telemetry(session_id);
 CREATE INDEX IF NOT EXISTS idx_telemetry_project ON telemetry(project_id);
 CREATE INDEX IF NOT EXISTS idx_telemetry_model ON telemetry(model_id);
+CREATE INDEX IF NOT EXISTS idx_access_tokens_user ON access_tokens(user_id);
 CREATE INDEX IF NOT EXISTS idx_projects_user ON projects(user_id);
 CREATE INDEX IF NOT EXISTS idx_models_project ON models(project_id);
 CREATE INDEX IF NOT EXISTS idx_api_keys_project ON api_keys(project_id);
@@ -124,6 +143,10 @@ _MIGRATIONS = [
     ("api_keys", "name", "TEXT"),
     ("api_keys", "last_used_at", "TEXT"),
     ("upstream_configs", "auth_header_name", "TEXT"),
+    ("telemetry", "key_id", "TEXT"),
+    ("telemetry", "row_count", "INTEGER"),
+    ("telemetry", "evidence", "TEXT"),
+    ("telemetry", "explanation", "TEXT"),
 ]
 
 

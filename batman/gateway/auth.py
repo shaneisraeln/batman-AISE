@@ -61,7 +61,7 @@ def is_expired(record: APIKeyRecord, now: datetime | None = None) -> bool:
         if exp.tzinfo is None:
             exp = exp.replace(tzinfo=timezone.utc)
     except ValueError:
-        return False
+        return True  # unreadable expiry: fail closed rather than never expire
     return now >= exp
 
 

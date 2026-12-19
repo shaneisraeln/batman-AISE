@@ -35,6 +35,19 @@ class Model:
 
 
 @dataclass
+class AccessToken:
+    token_id: str
+    user_id: str
+    name: str
+    token_hash: str
+    scopes: list[str]
+    status: str  # active | revoked
+    created_at: str
+    expires_at: str
+    last_used_at: str | None = None
+
+
+@dataclass
 class UpstreamConfig:
     model_id: str
     user_id: str

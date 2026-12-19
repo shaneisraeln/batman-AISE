@@ -25,6 +25,10 @@ appear here and in Git.
 | `BATMAN_MAX_PREDICT_COLS` | No (default `4096`) | No | Max features per row (DoS bound). |
 | `BATMAN_RL_RPM` | No (default `60`) | No | Per-key requests/minute for `/v1/predict`. |
 | `BATMAN_RL_BURST` | No (default `10`) | No | Per-key burst allowance. |
+| `BATMAN_RL_ROWS_PER_MINUTE` | No (default `6000`) | No | Per-key input rows/minute. One request can carry many rows. |
+| `BATMAN_BATCH_ROW_ALLOWANCE` | No (default `1000`) | No | Rows a session may send in batches before extraction is enforced instead of only logged. |
+| `BATMAN_KEY_SIGNAL_CAP` | No (default `0.5`) | No | Ceiling for extraction evidence spread over many sessions on one key: `0.5` logs, `0.7` rate-limits, `1.0` may block. |
+| `BATMAN_CORS_ORIGIN_REGEX` | No (default unset) | No | Optional pattern for preview deployments. Make it specific to your project; `*.vercel.app` is no longer allowed automatically. |
 | `PORT` | Auto (Render sets it) | No | Render injects this; the Docker CMD binds `0.0.0.0:$PORT` (falls back to 8100 locally). Do **not** set it manually on Render. |
 
 ## Minimal set for a free production deploy

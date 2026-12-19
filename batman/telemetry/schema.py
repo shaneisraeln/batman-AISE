@@ -36,6 +36,11 @@ class TelemetryEvent:
     action: str = "ALLOW"
     latency_ms: float = 0.0
     reason: str = ""
+    key_id: str | None = None
+    row_count: int = 1
+    # Why the decision was made. Kept only for requests that were flagged.
+    evidence: dict[str, Any] | None = None
+    explanation: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -53,6 +58,10 @@ class TelemetryEvent:
             "action": self.action,
             "latency_ms": self.latency_ms,
             "reason": self.reason,
+            "key_id": self.key_id,
+            "row_count": self.row_count,
+            "evidence": self.evidence,
+            "explanation": self.explanation,
         }
 
 

@@ -25,6 +25,7 @@ from batman.detection.extraction import ExtractionDetector
 from batman.detection.isolation_forest import IsolationForestDetector
 from batman.detection.rules import RulesEngine
 from batman.features.extractor import FeatureExtractor
+from batman.features.queries import QueryTracker, row_outlier_index
 from batman.features.session import SessionStore
 from batman.gateway.rate_limit import SlidingWindowRateLimiter
 from batman.gateway.validation import ValidationConfig, validate_request
@@ -78,6 +79,7 @@ class SecurityEngine:
         self.extractor = FeatureExtractor()
         self.sessions = SessionStore()
         self.rate_limiter = SlidingWindowRateLimiter(self.settings.rate_limit)
+        self.queries = QueryTracker(self.settings.query_volume, self.extraction_detector)
 
         # Policy + agents.
         self.policy = PolicyEngine(PolicyConfig(), mode=self.mode)
@@ -120,8 +122,14 @@ class SecurityEngine:
         now = time.monotonic()
         request_id = new_request_id()
 
+        # Session ids are chosen by the caller, so they are only meaningful within
+        # one model. Without this scope, tenants using the same id would share
+        # behavioral history.
+        session_scope = f"{project_id}\x1f{model_id}\x1f{session_id}"
+        caller_scope = key_id or session_scope
+
         # 1) Rate limiting (deterministic floor).
-        rl = self.rate_limiter.check(f"{key_id or session_id}")
+        rl = self.rate_limiter.check(caller_scope)
         rate_limited = not rl.allowed
 
         # 2) Validation.
@@ -129,7 +137,7 @@ class SecurityEngine:
         arr = vres.array if vres.array is not None else np.zeros((1, 1))
 
         # 3) Session update + feature extraction.
-        session = self.sessions.get(session_id)
+        session = self.sessions.get(session_scope)
         session.record(ts=now, input_vec=arr[0] if arr.ndim == 2 else arr)
         feats = self.extractor.extract(arr, session, now=now)
         feat_values = feats.to_dict()
@@ -145,11 +153,36 @@ class SecurityEngine:
             rule_events.append(
                 RuleEvent("rate_limit_exceeded", "medium", rl.reason)
             )
+        rows = arr if vres.ok and arr.ndim == 2 else arr[:0]
+        outlier = row_outlier_index(rows)
+        if outlier is not None:
+            rule_events.append(
+                RuleEvent(
+                    "batch_row_outlier", "medium",
+                    f"row {outlier} is far larger than the rest of the batch",
+                )
+            )
+        if len(rows) and not self.queries.admit_rows(caller_scope, len(rows), now):
+            rate_limited = True
+            rule_events.append(
+                RuleEvent("row_quota_exceeded", "medium", "too many input rows per minute")
+            )
 
         # 5) ML detection.
         anomaly = self.anomaly_detector.predict(feats.vector())
+        if len(rows) > 1 and self.anomaly_detector.ready:
+            batch_score = self.anomaly_detector.batch_score(feats.vector(), rows)
+            if batch_score > anomaly.score:
+                anomaly.score = batch_score
+                anomaly.is_anomalous = batch_score >= anomaly.extra["threshold"]
         session.anomaly_history.append(anomaly.score)
         extraction = self.extraction_detector.detect(feat_values, session)
+        # Evidence the per-request view misses: rows inside batches, and probing
+        # spread over many session ids on one key.
+        if len(rows):
+            extraction = self.queries.strongest(
+                extraction, rows, session_scope, key_id, now
+            )
 
         # Behavioral warmup: the anomaly detector reasons over behavioral history
         # (request rate, session count, query relationships). During the first
@@ -176,7 +209,7 @@ class SecurityEngine:
             "unique_input_ratio": round(feat_values.get("unique_input_ratio", 1.0), 3),
         }
         decision = self.orchestrator.handle(
-            evidence, session_summary, session_key=session_id
+            evidence, session_summary, session_key=session_scope
         )
 
         # Rate-limit action override: if limiter tripped and no stronger action,
@@ -201,7 +234,13 @@ class SecurityEngine:
 
         latency_ms = (time.perf_counter() - start) * 1000.0
 
-        # 9) Telemetry (no raw inputs stored).
+        # 9) Telemetry (no raw inputs stored). Keep the "why" for anything flagged
+        # so it can be reviewed later; retrieved RAG passages are static, skip them.
+        flagged = decision.action != Action.ALLOW or decision.threat_type != ThreatType.NONE
+        explanation = None
+        if flagged and decision.explanation is not None:
+            explanation = decision.explanation.to_dict()
+            explanation.pop("rag_context", None)
         event = TelemetryEvent(
             request_id=request_id,
             timestamp=utcnow_iso(),
@@ -217,6 +256,10 @@ class SecurityEngine:
             action=decision.action.value,
             latency_ms=round(latency_ms, 3),
             reason=decision.reason,
+            key_id=key_id,
+            row_count=max(1, len(rows)),
+            evidence=evidence.to_dict() if flagged else None,
+            explanation=explanation,
         )
         try:
             self.store.record_telemetry(event)

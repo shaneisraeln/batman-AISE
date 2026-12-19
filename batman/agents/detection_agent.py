@@ -25,7 +25,7 @@ class DetectionAgent:
 
         # Decide the dominant threat type.
         threat_type = ThreatType.NONE
-        if any(r.name in {"nan_input", "inf_input", "malformed_input"} for r in rule_events):
+        if any(r.name in {"nan_input", "inf_input", "malformed_input", "batch_row_outlier"} for r in rule_events):
             threat_type = ThreatType.ANOMALOUS_INPUT
         if any(r.name in {"invalid_authentication", "known_blocked_key"} for r in rule_events):
             threat_type = ThreatType.INVALID_REQUEST

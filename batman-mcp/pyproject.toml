@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "batman-mcp"
+dynamic = ["version"]
+description = "MCP server for BATMAN: investigate attacks on your ML models from an AI assistant."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [{ name = "BATMAN" }]
+keywords = ["mcp", "ml", "security", "model-extraction", "threat-detection"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Topic :: Security",
+]
+dependencies = [
+    "batman-ml>=0.2.0,<0.3",
+    "mcp>=2.3,<3",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+batman-mcp = "batman_mcp.__main__:main"
+
+[project.urls]
+Homepage = "https://github.com/shaneisraeln/batman-AISE"
+Source = "https://github.com/shaneisraeln/batman-AISE/tree/main/batman-mcp"
+
+[tool.setuptools.packages.find]
+include = ["batman_mcp*"]
+
+[tool.setuptools.dynamic]
+version = { attr = "batman_mcp.__version__" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
